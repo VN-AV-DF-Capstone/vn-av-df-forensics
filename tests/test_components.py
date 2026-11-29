@@ -674,6 +674,85 @@ def test_vrt_worker_falls_back_to_s3fd_box(tmp_path):
     assert failed.returncode and "Face not detected" in failed.stderr
 
 
+def test_vrt_worker_skips_gpen_cuda_build(tmp_path):
+    """Op GPEN không build JIT (load giả mà gọi là lỗi ninja); gpen_model nhận bản PyTorch thuần."""
+    import os
+    import subprocess
+    import sys
+    import textwrap
+
+    from vn_av_df.generation import vrt_worker
+
+    stubs = tmp_path / "stubs"
+    files = {
+        "torch/__init__.py": "class cuda:\n    is_available = staticmethod(lambda: True)\n",
+        "torch/utils/__init__.py": "",
+        "torch/utils/cpp_extension.py": (
+            "def load(*args, **kwargs):\n    raise RuntimeError('ninja: build stopped')\n"
+        ),
+        "torch/nn/__init__.py": "",
+        "torch/nn/functional.py": (
+            "def leaky_relu(x, negative_slope):\n    return max(x, x * negative_slope)\n"
+        ),
+        "dlib.py": "",
+    }
+    repo = tmp_path / "repo"
+    op = "third_part/GPEN/face_model/op"
+    files_repo = {
+        "utils/__init__.py": "",
+        "utils/ffhq_preprocess.py": (
+            "class Croper:\n    get_landmark = crop = lambda self, *a, **k: None\n"
+        ),
+        "third_part/GPEN/face_model/__init__.py": "",
+        f"{op}/__init__.py": (
+            "from .fused_act import fused_leaky_relu\nfrom .upfirdn2d import upfirdn2d\n"
+        ),
+        f"{op}/fused_act.py": textwrap.dedent(
+            """
+            from torch.utils.cpp_extension import load
+            fused = load('fused', sources=[])
+            def fused_leaky_relu(input, bias, negative_slope=0.2, scale=2, device='cpu'):
+                return fused.fused_bias_act(input, bias)
+            """
+        ),
+        f"{op}/upfirdn2d.py": textwrap.dedent(
+            """
+            from torch.utils.cpp_extension import load
+            upfirdn2d_op = load('upfirdn2d', sources=[])
+            def upfirdn2d(input, kernel, up=1, down=1, pad=(0, 0), device='cpu'):
+                return upfirdn2d_op.upfirdn2d(input, kernel)
+            def upfirdn2d_native(*args):
+                return ('native', args)
+            """
+        ),
+        "third_part/GPEN/face_model/gpen_model.py": (
+            "from face_model.op import fused_leaky_relu, upfirdn2d\n"
+        ),
+        "inference.py": textwrap.dedent(
+            """
+            import sys
+            sys.path.insert(0, 'third_part/GPEN')
+            from face_model.gpen_model import fused_leaky_relu, upfirdn2d
+            class T(float):
+                ndim = 2
+                def view(self, shape):
+                    return self
+            out = [fused_leaky_relu(T(-1.0), T(0.0), scale=2), upfirdn2d('x', 'k', up=2, pad=(1, 0))]
+            open(sys.argv[sys.argv.index('--outfile') + 1], 'w').write(repr(out))
+            """
+        ),
+    }
+    for root, table in ((stubs, files), (repo, files_repo)):
+        for name, text in table.items():
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text(text, encoding="utf-8")
+    out = tmp_path / "result.txt"
+    env = {**os.environ, "PYTHONPATH": str(stubs)}
+    command = [sys.executable, vrt_worker.__file__, "--outfile", str(out)]
+    subprocess.run(command, cwd=repo, env=env, check=True)
+    assert out.read_text() == "[-0.4, ('native', ('x', 'k', 2, 2, 1, 1, 1, 0, 1, 0))]"
+
+
 def test_wandb_failure_does_not_stop_run(monkeypatch, capsys):
     """Key / quyền W&B sai: cảnh báo rồi chạy tiếp không log (file local vẫn là bằng chứng)."""
     import sys

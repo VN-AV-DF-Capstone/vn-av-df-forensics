@@ -8,16 +8,51 @@ không thấy mặt, lấy hộp mặt từ S3FD (face_alignment, chính bộ d�
 rồi vẫn đặt landmark bằng shape predictor 68 điểm của dlib như upstream. Frame dlib thấy mặt
 giữ y như cũ. S3FD cũng trượt thì báo "Face not detected" để pipeline bỏ job vì lý do mặt.
 
+GPEN (bước làm nét mặt) build JIT hai op CUDA fused_bias_act, upfirdn2d bằng ninja ngay lúc import.
+torch 1.9 cu111 của env không build được với nvcc/gcc mới của Kaggle ("ninja: build stopped").
+Upstream đã có nhánh PyTorch thuần cho cả hai op (dùng khi không có CUDA): bỏ bước build và luôn
+đi nhánh đó. Phép tính như nhau (leaky ReLU cộng bias rồi nhân scale; pad, chèn 0, conv2d), chỉ
+chậm hơn và lệch số thực rất nhỏ.
+
     python vrt_worker.py --face face.mp4 --audio audio.wav --outfile result.mp4 ...
 """
 
+import importlib
 import os
 import runpy
 import sys
 
 
+def native_gpen_ops():
+    if not os.path.isdir("third_part/GPEN/face_model/op"):
+        return
+    sys.path.insert(0, "third_part/GPEN")  # như inference.py, để gpen_model dùng lại module này
+    import torch.nn.functional as F
+    from torch.utils import cpp_extension
+
+    build = cpp_extension.load
+    cpp_extension.load = lambda *args, **kwargs: None
+    try:
+        op = importlib.import_module("face_model.op")
+        fused_act = importlib.import_module("face_model.op.fused_act")
+        firdn = importlib.import_module("face_model.op.upfirdn2d")
+    finally:
+        cpp_extension.load = build
+
+    def fused_leaky_relu(input, bias, negative_slope=0.2, scale=2**0.5, device="cpu"):
+        shape = (1, -1) + (1,) * (input.ndim - 2)
+        return scale * F.leaky_relu(input + bias.view(shape), negative_slope=negative_slope)
+
+    def upfirdn2d(input, kernel, up=1, down=1, pad=(0, 0), device="cpu"):
+        return firdn.upfirdn2d_native(input, kernel, up, up, down, down, *pad, *pad)
+
+    fused_act.fused_leaky_relu = op.fused_leaky_relu = fused_leaky_relu
+    firdn.upfirdn2d = op.upfirdn2d = upfirdn2d
+
+
 def main():
     sys.path.insert(0, os.getcwd())
+    native_gpen_ops()
     import dlib
     import numpy as np
     from utils import ffhq_preprocess
