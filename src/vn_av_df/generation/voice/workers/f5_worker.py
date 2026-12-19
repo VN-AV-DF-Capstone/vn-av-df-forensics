@@ -42,8 +42,13 @@ def load():
     checkpoint = sorted([*folder.rglob("*.pt"), *folder.rglob("*.safetensors")])[-1]
     if checkpoint.suffix == ".pt":
         checkpoint = ema_only(checkpoint)
-    # Repo này không có vocab.txt: danh sách ký tự nằm trong config.json (không phải JSON).
-    vocab = folder / "config.json"
+    # Repo này không có vocab.txt: danh sách ký tự nằm trong config*.json (không phải JSON). Từ 22/11/2026
+    # repo có thêm model_last_6000h.pt với vocab riêng config_6000h.json (nhiều hơn 2 ký tự): vocab phải
+    # đi theo đúng checkpoint, không thì nạp lỗi size mismatch ở text_embed.
+    tag = checkpoint.stem.removesuffix("_ema").removeprefix("model_last")
+    vocab = folder / f"config{tag}.json"
+    if not vocab.is_file():
+        vocab = folder / "config.json"
     # Model train theo F5TTS_Base (text_mask_padding=False, pe_attn_head=1), khác mặc định DiT 1.x.
     base = files("f5_tts").joinpath("configs/F5TTS_Base.yaml")
     arch = OmegaConf.to_container(OmegaConf.load(str(base)).model.arch)
